@@ -7,7 +7,7 @@ The native ggml engine builds with its SYCL backend and runs `native-int4` on Xe
 2x Arc Pro B60 (24 GB, 456 GB/s), Level Zero 1.18.40196, oneAPI 2026.2 (icpx), host Core i7-8700.
 Model `meta-models/Muse-Glimmer-1.5-30B-ExecuTorch` `native-int4` (15.7 GB `model.ptn`, `dflash2.ptn` draft),
 greedy, one GPU (`sycl:1`), ggml SYCL with `GGML_SYCL_F16=ON`, oneDNN off.
-Method: `packaging/xpu/bench_decode.sh` (difference of a short and a long run, so load/JIT cancel), 3 reps.
+Method: `packaging/xpu/bench_stats.sh` (engine-reported prefill/decode time).
 Profiles: unitrace (`-d`, `--chrome-device-logging`). VTune could not be used: it does not recognise the host CPU,
 so no hardware counters (XMX activity, stalls) were collected.
 
@@ -24,15 +24,27 @@ so no hardware counters (XMX activity, stalls) were collected.
 3. Fix (`patches/0001`): allow reorder for XMX-capable types up to `GGML_SYCL_XMX_MAX_COLS` (80) columns and
    bootstrap it before dispatch.
 
-## Results (DFlash, 400 new tokens, median of 3)
-| prompt | plain decode | DFlash before | DFlash after | after / before |
-|---|---|---|---|---|
-| code (prime function) | ~25 tok/s | ~71 tok/s | ~97 tok/s | 1.4x |
-| prose (TCP vs UDP) | ~25 tok/s | ~31 tok/s | ~59 tok/s | 1.9x |
+## Results
+Measured with the engine's own accounting (`packaging/xpu/bench_stats.sh`, `[stats]` line: `completion_tokens / decode_ms`),
+200 new tokens, greedy, one B60, code prompt, DFlash `n_draft=7`; 3 reps each, spread under 1%.
 
-The "before" path is reproduced on the same binary with `GGML_SYCL_XMX_MAX_COLS=8`. Prefill, TTFT, VRAM and
-two-GPU use are not measured. The benchmark is a difference of two wall-clock runs, so each figure carries roughly
-+-10% noise (reps ranged 69-80 and 94-102 on the code prompt).
+| configuration | decode tok/s |
+|---|---|
+| plain decode (no DFlash) | 24.8 |
+| DFlash, before patch (`GGML_SYCL_XMX_MAX_COLS=8` reproduces it) | 50.5 |
+| DFlash, after patch 0001 | **82.3** |
+
+After/before 1.63x; after/plain 3.3x. The draft length matters and is prompt dependent (1 rep each, decode tok/s):
+
+| n_draft | 3 | 5 | 7 | 11 | 15 |
+|---|---|---|---|---|---|
+| code prompt | 63.6 | 81.0 | 82.6 | 94.7 | 97.4 |
+| prose prompt (TCP vs UDP) | 50.2 | 54.5 | 51.2 | 49.6 | 46.8 |
+
+The default (7) is left unchanged; a fixed better value does not exist across these two prompts.
+(An earlier estimate that differenced the wall time of 1-token and N-token runs was too noisy and is superseded.)
+Prefill is ~3.0-3.6 s for 11-16 prompt tokens: that is first-call cost (weight reorder, JIT), not throughput, and TTFT
+for a warm engine is not measured. VRAM and two-GPU use are not measured.
 
 ## Correctness
 Speculative verification batches rows differently from 1-row decoding, so greedy output can diverge from plain

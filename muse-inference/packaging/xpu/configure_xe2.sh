@@ -9,12 +9,17 @@ BUILD=$1; ET=$2; shift 2
 : "${MKL_CMAKE_DIR:?set MKL_CMAKE_DIR to <mkl>/lib/cmake/mkl (oneMKL devel)}"
 PY=${PYTHON:-python3}
 # Apply the Xe2 patches to ggml (idempotent): see patches/README
-GGML=$ET/backends/native/third-party/llama.cpp
-for patch in "$(cd "$(dirname "$0")" && pwd)"/patches/*.patch; do
-  if git -C "$GGML" apply --check "$patch" 2>/dev/null; then git -C "$GGML" apply "$patch";
-  elif git -C "$GGML" apply --check -R "$patch" 2>/dev/null; then echo "already applied: $(basename "$patch")";
-  else echo "cannot apply $patch" >&2; exit 1; fi
-done
+PATCHES="$(cd "$(dirname "$0")" && pwd)/patches"
+apply_all() { # <repo-dir> <patch>...
+  local repo=$1; shift
+  for patch in "$@"; do
+    if git -C "$repo" apply --check "$patch" 2>/dev/null; then git -C "$repo" apply "$patch";
+    elif git -C "$repo" apply --check -R "$patch" 2>/dev/null; then echo "already applied: $(basename "$patch")";
+    else echo "cannot apply $patch" >&2; exit 1; fi
+  done
+}
+apply_all "$ET/backends/native/third-party/llama.cpp" "$PATCHES"/*.patch  # ggml
+apply_all "$ET" "$PATCHES"/executorch/*.patch                              # runner stats
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 cmake -G Ninja -S "$HERE/native" -B "$BUILD" \
   -DPython_EXECUTABLE="$PY" -DPYTHON_EXECUTABLE="$PY" \

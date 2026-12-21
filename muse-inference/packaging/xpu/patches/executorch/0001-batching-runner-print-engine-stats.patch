@@ -1,0 +1,29 @@
+diff --git a/examples/models/muse-glimmer/runtime/runners/muse_glimmer_batching_runner.cpp b/examples/models/muse-glimmer/runtime/runners/muse_glimmer_batching_runner.cpp
+index 4a837e7246..39a9929285 100644
+--- a/examples/models/muse-glimmer/runtime/runners/muse_glimmer_batching_runner.cpp
++++ b/examples/models/muse-glimmer/runtime/runners/muse_glimmer_batching_runner.cpp
+@@ -10,6 +10,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <fstream>
++#include <cstdio>
+ #include <iostream>
+ #include <string_view>
+ 
+@@ -136,6 +137,16 @@ int main(int argc, char** argv) {
+         [](llm::serving::GenerationEvent event) {
+           if (auto* text = std::get_if<llm::serving::TextEvent>(&event))
+             std::cout << text->text << std::flush;
++          else if (auto* done = std::get_if<llm::serving::TerminalEvent>(&event)) {
++            // The engine's own accounting, on stderr so stdout stays the text.
++            const auto& st = done->stats;
++            std::fprintf(
++                stderr,
++                "\n[stats] prompt_tokens=%zu prefill_ms=%.1f completion_tokens=%zu decode_ms=%.1f decode_tok_s=%.2f\n",
++                st.prompt_tokens, st.prefill_ms, st.completion_tokens,
++                st.decode_ms,
++                st.decode_ms > 0 ? st.completion_tokens * 1000.0 / st.decode_ms : 0.0);
++          }
+         });
+     if (const auto* error =
+             std::get_if<llm::serving::ServingError>(&generated)) {
