@@ -35,6 +35,26 @@ first-call cost (weight reorder and JIT). A 2729-token prompt takes 7.5 s.
 Not measured: warm TTFT, VRAM, two-GPU use, logit/KL or task-quality benchmarks, XMX counters (VTune does not
 recognise the host CPU; only unitrace kernel times were collected).
 
+### Round 2: accuracy, host idle, verify kernel
+
+Full detail in `muse-inference/docs/xe2.md` ("Round 2"). Baseline kept as tag `baseline-82tps`.
+
+| Code prompt, decode tok/s (3 runs, no diagnostics) | n_draft=7 (default) | n_draft=15 |
+|---|---|---|
+| Round 1 result, reproduced this round | **82.4** (±0.1) | **97.1** (±0.2) |
+| `GGML_SYCL_XMX_KS=8` (patch 0002, opt-in) | 79.7 (±0.2) | 97.0 (knob does not apply) |
+
+- **Per cycle** (n_draft=7): ~60 ms = verify 48.3 + draft 12.4 + host 0.4; 4.88 committed tokens per verify, 57.1% of
+  proposals accepted. n_draft=15: verify 54.5 + draft 13.9 + host 0.6, 6.45 committed per verify, 37.8% accepted.
+- **GPU idle** is about 5 ms per cycle (8%) at n_draft=7 and about 7 ms (10%) at n_draft=15. The earlier "26 ms host
+  wait per verify" was an artefact of tracing and is not present untraced.
+- **Verify accuracy** against plain decoding on identical contexts (4 prompts, 482 rows): top-1 agreement 99.4%, KL mean
+  4e-4, max |logit error| 1.4. Greedy output still flips at near-ties (0.03-0.14 logit gaps) on 3 of 4 prompts, after
+  18-195 tokens; the old fp16-expansion path has the same error level.
+- **Verify kernel**: an 8-thread K split of the 8-column XMX tile makes the verify 5% faster (48.3 -> 46.0 ms) with no
+  accuracy loss, but draft acceptance moves with the changed rounding and end-to-end speed is flat to slightly lower, so
+  it is **not** the default. Goal "code > 100 tok/s" was **not** reached.
+
 ## What was found
 
 - Plain decode is already at the memory roofline: 15.7 GB per token at 456 GB/s is 34.4 ms, and the measured device
@@ -75,7 +95,7 @@ python muse-inference/packaging/xpu/check_greedy.py        # DFlash vs plain gre
 
 - `muse-inference/packaging/xpu/configure_xe2.sh`: build script
 - `muse-inference/packaging/xpu/patches/`: ggml patch (reorder wide-batch weights) and ExecuTorch runner patch (`[stats]` line)
-- `muse-inference/packaging/xpu/bench_stats.sh`, `check_greedy.py`: benchmark and correctness tools
+- `muse-inference/packaging/xpu/bench_stats.sh`, `bench_cycle.sh`, `check_greedy.py`, `compare_logits.py`, `accuracy_suite.py`: benchmark, per-cycle metrics, and logit-level accuracy tools
 - `muse-inference/docs/xe2.md`: full findings, profiles, failed hypotheses (including AOT `frexpf` failure), remaining work
 
 ## Status

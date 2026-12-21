@@ -2,3 +2,7 @@ Patches against ggml (backends/native/third-party/llama.cpp of the pinned ExecuT
 0001: reorder Q4_K/Q5_K/Q6_K/... weights that only ever see 9..80 activation columns (the 16-row DFlash draft
       block) so they take the XMX kernel instead of dequantize-to-fp16 + oneMKL GEMM every call.
 executorch/0001: the batching runner prints the engine's own prefill/decode accounting on stderr ([stats] line).
+0002: GGML_SYCL_XMX_KS={4,8,16,32} sets the K-split thread count of the 8-column XMX tile (the verify of 7 drafted
+      tokens). Default 32 = unchanged. 8 cuts verify by ~5% but did not improve end-to-end speed (see docs/xe2.md).
+executorch/0002: diagnostics, inert unless set: SPEC_TIMING=1 (host phase timers of verify/draft/accept, engine run)
+      and LOGIT_DUMP=<file> (full logit rows of every plain decode and verify, for packaging/xpu/compare_logits.py).

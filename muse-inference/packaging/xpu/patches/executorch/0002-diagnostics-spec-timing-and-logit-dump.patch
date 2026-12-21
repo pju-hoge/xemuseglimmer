@@ -1,0 +1,315 @@
+diff --git a/backends/native/llm/batching/native_executor.cpp b/backends/native/llm/batching/native_executor.cpp
+index c2aad35395..33520df810 100644
+--- a/backends/native/llm/batching/native_executor.cpp
++++ b/backends/native/llm/batching/native_executor.cpp
+@@ -12,6 +12,8 @@
+ #include <executorch/backends/native/llm/batching/native_executor.h>
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdlib>
+ #include <cstdio>
+ #include <exception>
+ #include <functional>
+@@ -34,6 +36,60 @@
+ #include <executorch/runtime/backend/options.h>
+ #include <executorch/runtime/platform/log.h>
+ 
++namespace {
++// Diagnostics (env LOGIT_DUMP=<file>, SPEC_TIMING=1); inert when unset.
++struct DiagState {
++  FILE* dump = nullptr;
++  bool timing = std::getenv("SPEC_TIMING") != nullptr;
++  double fwd_ms = 0, out_ms = 0, fin_ms = 0, pack_ms = 0;
++  unsigned long n = 0;
++  DiagState() {
++    if (const char* f = std::getenv("LOGIT_DUMP")) {
++      dump = std::fopen(f, "wb");
++    }
++  }
++  ~DiagState() {
++    if (dump) {
++      std::fclose(dump);
++    }
++    if (timing && n) {
++      std::fprintf(
++          stderr,
++          "native verify ms/verify: n %lu pack+begin %.3f forward(issue+sync?) %.3f get_output(wait+D2H) %.3f finish %.3f\n",
++          n, pack_ms / n, fwd_ms / n, out_ms / n, fin_ms / n);
++    }
++  }
++};
++DiagState& diag() {
++  static DiagState d;
++  return d;
++}
++using DClk = std::chrono::steady_clock;
++double dms(DClk::time_point t) {
++  return std::chrono::duration<double, std::milli>(DClk::now() - t).count();
++}
++// Record: int32 kind (0 plain, 1 verify), int32 rows, int32 vocab,
++// then per row: int64 position, int32 input token (-1 unknown); then floats.
++void dump_rows(
++    int kind,
++    int vocab,
++    const std::vector<int64_t>& pos,
++    const std::vector<int32_t>& tok,
++    const float* logits) {
++  FILE* f = diag().dump;
++  if (!f) {
++    return;
++  }
++  const int32_t hdr[3] = {kind, static_cast<int32_t>(pos.size()), vocab};
++  std::fwrite(hdr, sizeof(hdr), 1, f);
++  for (size_t i = 0; i < pos.size(); ++i) {
++    std::fwrite(&pos[i], sizeof(int64_t), 1, f);
++    std::fwrite(&tok[i], sizeof(int32_t), 1, f);
++  }
++  std::fwrite(logits, sizeof(float), pos.size() * static_cast<size_t>(vocab), f);
++}
++} // namespace
++
+ namespace ptn {
+ 
+ namespace batching = executorch::extension::llm::batching;
+@@ -1091,6 +1147,16 @@ bool NativeExecutor::run_impl(
+         logits.resize(elements);
+       }
+       executable.get_output(0, logits.data(), elements, ScalarType::Float);
++      if (diag().dump) {
++        std::vector<int64_t> dp;
++        std::vector<int32_t> dt;
++        for (size_t row = 0; row < rows.inputs.size(); ++row) {
++          dp.push_back(static_cast<int64_t>(
++              step->positions[step->logit_indices[rows.inputs[row]]]));
++          dt.push_back(-1);
++        }
++        dump_rows(0, state_->vocab_size, dp, dt, logits.data());
++      }
+       // Non-const: the sampler reduces each row in place.
+       auto selected = executorch::extension::make_tensor_ptr(
+           {static_cast<int32_t>(k), state_->vocab_size}, logits.data());
+@@ -1191,9 +1257,11 @@ bool NativeExecutor::verify_impl(
+       }
+       row += range.rows;
+     }
++    const auto t_pack = DClk::now();
+     if (!state_->sessions->begin_verify(*step)) {
+       return false;
+     }
++    if (diag().timing) { diag().pack_ms += dms(t_pack); }
+     // Returns whether every owner rolled back.
+     const auto rollback = [&] {
+       bool all = true;
+@@ -1216,17 +1284,37 @@ bool NativeExecutor::verify_impl(
+       return all;
+     };
+     try {
+-      if (state_->forward(
++      const auto t_f = DClk::now();
++      const bool fwd_ok = state_->forward(
+               *state_->executable,
+               state_->raw_input_slots,
+               step->packed,
+               0,
+               static_cast<int>(width),
+               selector,
+-              taps.get())) {
++              taps.get());
++      if (diag().timing) { diag().fwd_ms += dms(t_f); }
++      if (fwd_ok) {
++        const auto t_o = DClk::now();
+         state_->executable->get_output(
+             0, logits.data(), logits.size(), ScalarType::Float);
+-        if (state_->sessions->finish_verify(*step)) {
++        if (diag().timing) { diag().out_ms += dms(t_o); }
++        if (diag().dump) {
++          std::vector<int64_t> dp;
++          std::vector<int32_t> dt;
++          for (size_t i = 0; i < step->ranges.size(); ++i) {
++            const auto& range = step->ranges[i];
++            for (int j = 0; j < range.rows; ++j) {
++              dp.push_back(static_cast<int64_t>(range.start) + j);
++              dt.push_back(static_cast<int32_t>(sequences[i].tokens[j]));
++            }
++          }
++          dump_rows(1, state_->vocab_size, dp, dt, logits.data());
++        }
++        const auto t_fin = DClk::now();
++        const bool fin_ok = state_->sessions->finish_verify(*step);
++        if (diag().timing) { diag().fin_ms += dms(t_fin); ++diag().n; }
++        if (fin_ok) {
+           result.lease.taps = std::move(taps);
+           out = std::move(result);
+           return true;
+diff --git a/backends/native/runtime/engine/ggml/GgmlExecutor.cpp b/backends/native/runtime/engine/ggml/GgmlExecutor.cpp
+index e8152e700e..77e5e5197c 100644
+--- a/backends/native/runtime/engine/ggml/GgmlExecutor.cpp
++++ b/backends/native/runtime/engine/ggml/GgmlExecutor.cpp
+@@ -7,6 +7,8 @@
+ #include <executorch/backends/native/runtime/engine/ggml/GgmlExecutor.h>
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdlib>
+ #include <array>
+ #include <cctype>
+ #include <cmath>
+@@ -771,8 +773,27 @@ class GgmlExecutable final : public EngineExecutable,
+         std::max(state_.compute_buffer_peak_bytes, bytes);
+   }
+ 
++  struct RunDiag {
++    bool on = std::getenv("SPEC_TIMING") != nullptr;
++    double up = 0, comp = 0, stage = 0, get = 0;
++    unsigned long n = 0;
++    ~RunDiag() {
++      if (on && n) {
++        std::fprintf(stderr,
++            "ggml run ms/call: n %lu uploads %.3f graph_compute %.3f staging %.3f tensor_get %.3f\n",
++            n, up / n, comp / n, stage / n, get / n);
++      }
++    }
++  };
++  static RunDiag& rd() { static RunDiag d; return d; }
++  static double rms(std::chrono::steady_clock::time_point t) {
++    return std::chrono::duration<double, std::milli>(
++               std::chrono::steady_clock::now() - t).count();
++  }
++
+   void run(const GraphInstance& instance) {
+     ggml_backend_sched_t scheduler = state_.scheduler.get();
++    const auto t_up = std::chrono::steady_clock::now();
+     for (const Upload& upload : instance.uploads) {
+       if (upload.tensor->buffer == nullptr) {
+         continue;
+@@ -789,13 +810,17 @@ class GgmlExecutable final : public EngineExecutable,
+       ggml_backend_tensor_set(
+           rows.index, index.data(), 0, index.size() * sizeof(int32_t));
+     }
++    if (rd().on) { rd().up += rms(t_up); ++rd().n; }
++    const auto t_c = std::chrono::steady_clock::now();
+     const ggml_status status =
+         ggml_backend_sched_graph_compute(scheduler, instance.graph);
++    if (rd().on) { rd().comp += rms(t_c); }
+     if (status != GGML_STATUS_SUCCESS) {
+       throw std::runtime_error(
+           "ggml: graph execution failed with status " +
+           std::to_string(static_cast<int>(status)));
+     }
++    const auto t_s = std::chrono::steady_clock::now();
+     size_t staged = 0;
+     for (size_t i = 0; i < outputs_.size(); ++i) {
+       if (output_rows_[i].buffer == nullptr) {
+@@ -804,6 +829,9 @@ class GgmlExecutable final : public EngineExecutable,
+       }
+     }
+     uint8_t* staging = output_staging(staged);
++    if (rd().on) { rd().stage += rms(t_s); }
++    const auto t_g = std::chrono::steady_clock::now();
++    struct GetTimer { std::chrono::steady_clock::time_point t; ~GetTimer() { if (rd().on) rd().get += rms(t); } } get_timer{t_g};
+     for (size_t i = 0; i < outputs_.size(); ++i) {
+       OutputSlot& output = outputs_[i];
+       ggml_tensor* tensor = instance.outputs.at(i).tensor;
+diff --git a/extension/llm/batching/speculative/speculative_executor.cpp b/extension/llm/batching/speculative/speculative_executor.cpp
+index e2be01382b..ee82356478 100644
+--- a/extension/llm/batching/speculative/speculative_executor.cpp
++++ b/extension/llm/batching/speculative/speculative_executor.cpp
+@@ -16,7 +16,9 @@
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cstdint>
++#include <chrono>
+ #include <cstdio>
++#include <cstdlib>
+ #include <exception>
+ #include <functional>
+ #include <limits>
+@@ -396,6 +398,18 @@ class SpeculativeExecutor final : public Executor {
+     return session.draft.has_value();
+   }
+ 
++  // Host-side timing of each verify group (env SPEC_TIMING=1, diagnostic).
++  struct PhaseTiming {
++    double verify = 0, accept = 0, on_accept = 0, propose = 0, observe = 0;
++    std::uint64_t groups = 0;
++  };
++  using Clk = std::chrono::steady_clock;
++  static double ms_since(Clk::time_point t) {
++    return std::chrono::duration<double, std::milli>(Clk::now() - t).count();
++  }
++  const bool phase_timing_ = std::getenv("SPEC_TIMING") != nullptr;
++  PhaseTiming phase_;
++
+   void log_stats(SessionId sid, Session& session) {
+     if (!log_stats_ || !session.generated) {
+       return;
+@@ -420,6 +434,19 @@ class SpeculativeExecutor final : public Executor {
+     } else {
+       ET_LOG(Info, "%s", line);
+     }
++    if (phase_timing_ && phase_.groups > 0) {
++      char t[320];
++      std::snprintf(
++          t, sizeof(t),
++          "spec phase ms/verify: groups %" PRIu64 " verify %.3f accept+commit %.3f on_accept %.3f propose %.3f observe %.3f sum %.3f",
++          phase_.groups, phase_.verify / phase_.groups,
++          phase_.accept / phase_.groups, phase_.on_accept / phase_.groups,
++          phase_.propose / phase_.groups, phase_.observe / phase_.groups,
++          (phase_.verify + phase_.accept + phase_.on_accept + phase_.propose +
++           phase_.observe) / phase_.groups);
++      if (on_stats_) { on_stats_(t); } else { ET_LOG(Info, "%s", t); }
++      phase_ = {};
++    }
+     session.stats = {};
+     session.generated = false;
+   }
+@@ -751,7 +778,10 @@ class SpeculativeExecutor final : public Executor {
+      private:
+       VerifyResult& result_;
+     } release(result);
+-    if (!target_->verify(owners, result)) {
++    const auto t_v0 = Clk::now();
++    const bool verified_ok = target_->verify(owners, result);
++    if (phase_timing_) { phase_.verify += ms_since(t_v0); ++phase_.groups; }
++    if (!verified_ok) {
+       // A refused verify moved no frontier, so the group decodes plain.
+       return run_plain(batch, inputs, out);
+     }
+@@ -781,6 +811,7 @@ class SpeculativeExecutor final : public Executor {
+     if (result.first_row.size() != owners.size()) {
+       return false;
+     }
++    const auto t_a0 = Clk::now();
+     std::vector<std::pair<SessionId, ProposeRequest>> ahead;
+     std::vector<CommittedSpan> observed;
+     std::vector<Session*> observers;
+@@ -887,6 +918,8 @@ class SpeculativeExecutor final : public Executor {
+         drop(session);
+       }
+     }
++    if (phase_timing_) { phase_.accept += ms_since(t_a0); }
++    const auto t_o0 = Clk::now();
+     // A drafter that keeps acceptance statistics proposes on updated ones.
+     for (const auto& [session, k] : accepted) {
+       if (refresh_draft(*session) && !attempt([&, s = session, n = k] {
+@@ -896,7 +929,11 @@ class SpeculativeExecutor final : public Executor {
+         drop(*session);
+       }
+     }
++    if (phase_timing_) { phase_.on_accept += ms_since(t_o0); }
++    const auto t_p0 = Clk::now();
+     propose(ahead);
++    if (phase_timing_) { phase_.propose += ms_since(t_p0); }
++    const auto t_b0 = Clk::now();
+     std::vector<CommittedSpan> spans;
+     std::vector<Session*> owners_observed;
+     for (size_t j = 0; j < observed.size(); ++j) {
+@@ -910,6 +947,7 @@ class SpeculativeExecutor final : public Executor {
+         drop(*session);
+       }
+     }
++    if (phase_timing_) { phase_.observe += ms_since(t_b0); }
+     return true;
+   }
+ 

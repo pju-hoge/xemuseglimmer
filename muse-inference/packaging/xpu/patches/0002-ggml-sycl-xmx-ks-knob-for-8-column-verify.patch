@@ -1,0 +1,38 @@
+diff --git a/ggml/src/ggml-sycl/esimd.hpp b/ggml/src/ggml-sycl/esimd.hpp
+index 568173e..88b5f69 100644
+--- a/ggml/src/ggml-sycl/esimd.hpp
++++ b/ggml/src/ggml-sycl/esimd.hpp
+@@ -1344,8 +1344,31 @@ static void xmx_mul_mat_launch(const void *    vx,
+                                const int       glu_op,
+                                dpct::queue_ptr stream) {
+     // the fused kernel keeps two sets of accumulators in shared memory, half the threads for the same size
+-    constexpr int ks_max = xmx_n_split<NC>() / (FUSED ? 2 : 1);
+-    xmx_mul_mat_launch_ks<T, NC, ks_max, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd, glu_op,
++    constexpr int ks_def = xmx_n_split<NC>() / (FUSED ? 2 : 1);
++    if constexpr (!FUSED && NC == 8) {
++        // GGML_SYCL_XMX_KS={4,8,16,32} sets the K-split thread count of the 8 column tile (the verify of 7 drafted
++        // tokens), default 32. On Arc Pro B60 8 cuts the verify by about 5% (48.2 -> 46.0 ms) but changes the rounding
++        // order, so greedy trajectories move and the end-to-end gain was not demonstrated: opt in to experiment.
++        static const int ks_env = [] {
++            const char * e = getenv("GGML_SYCL_XMX_KS");
++            return e ? atoi(e) : 0;
++        }();
++        switch (ks_env) {
++#define XMX_KS_CASE(K)                                                                                          \
++    case K:                                                                                                     \
++        xmx_mul_mat_launch_ks<T, NC, K, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd, glu_op, \
++                                               stream);                                                         \
++        return
++            XMX_KS_CASE(4);
++            XMX_KS_CASE(8);
++            XMX_KS_CASE(16);
++            XMX_KS_CASE(32);
++#undef XMX_KS_CASE
++            default:
++                break;
++        }
++    }
++    xmx_mul_mat_launch_ks<T, NC, ks_def, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd, glu_op,
+                                                 stream);
+ }
+ 
