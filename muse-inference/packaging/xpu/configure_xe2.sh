@@ -8,6 +8,13 @@ BUILD=$1; ET=$2; shift 2
 : "${LIBZIP_DIR:?set LIBZIP_DIR to <prefix>/lib/cmake/libzip of a static libzip}"
 : "${MKL_CMAKE_DIR:?set MKL_CMAKE_DIR to <mkl>/lib/cmake/mkl (oneMKL devel)}"
 PY=${PYTHON:-python3}
+# Apply the Xe2 patches to ggml (idempotent): see patches/README
+GGML=$ET/backends/native/third-party/llama.cpp
+for patch in "$(cd "$(dirname "$0")" && pwd)"/patches/*.patch; do
+  if git -C "$GGML" apply --check "$patch" 2>/dev/null; then git -C "$GGML" apply "$patch";
+  elif git -C "$GGML" apply --check -R "$patch" 2>/dev/null; then echo "already applied: $(basename "$patch")";
+  else echo "cannot apply $patch" >&2; exit 1; fi
+done
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 cmake -G Ninja -S "$HERE/native" -B "$BUILD" \
   -DPython_EXECUTABLE="$PY" -DPYTHON_EXECUTABLE="$PY" \

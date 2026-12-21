@@ -1,0 +1,3 @@
+Patches against ggml (backends/native/third-party/llama.cpp of the pinned ExecuTorch), applied by configure_xe2.sh.
+0001: reorder Q4_K/Q5_K/Q6_K/... weights that only ever see 9..80 activation columns (the 16-row DFlash draft
+      block) so they take the XMX kernel instead of dequantize-to-fp16 + oneMKL GEMM every call.
