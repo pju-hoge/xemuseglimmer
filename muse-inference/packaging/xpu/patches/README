@@ -6,3 +6,7 @@ executorch/0001: the batching runner prints the engine's own prefill/decode acco
       tokens). Default 32 = unchanged. 8 cuts verify by ~5% but did not improve end-to-end speed (see docs/xe2.md).
 executorch/0002: diagnostics, inert unless set: SPEC_TIMING=1 (host phase timers of verify/draft/accept, engine run)
       and LOGIT_DUMP=<file> (full logit rows of every plain decode and verify, for packaging/xpu/compare_logits.py).
+0003: B60 Phase 4-6 SYCL optimizations: oneDNN W8A8 prefill GEMM, fused Gate+Up/SwiGLU, Q4_1 KV dequant,
+      attention mask and kernel reductions. Requires oneDNN (GGML_SYCL_DNN=ON).
+executorch/0003: B60 Phase 4-6 ExecuTorch optimizations: sliding-window ring active-span handling,
+      cache/prefix-cache fixes, DFlash2/serving integration, and tests. See docs/xe2-b60-phase6.md.

@@ -98,6 +98,18 @@ python muse-inference/packaging/xpu/check_greedy.py        # DFlash vs plain gre
 - `muse-inference/packaging/xpu/bench_stats.sh`, `bench_cycle.sh`, `check_greedy.py`, `compare_logits.py`, `accuracy_suite.py`: benchmark, per-cycle metrics, and logit-level accuracy tools
 - `muse-inference/docs/xe2.md`: full findings, profiles, failed hypotheses (including AOT `frexpf` failure), remaining work
 
+## B60 long-context and prefill optimization (Phase 4–6)
+
+This fork also carries an additional B60 optimization patch set (Phase 4–6). It enables oneDNN
+(`GGML_SYCL_DNN=ON`), adds W8A8 prefill GEMM, fused Gate+Up/SwiGLU, sliding-window ring span
+handling, and Q4_1 KV dequantization improvements.
+
+- A4 91.5k needle, 6-question average: **1,002.9 tok/s prefill (91.27 s), 38.5 tok/s decode**, 6/6 PASS
+- tokseccheck standard 12-cell matrix: overall average **186.67 tok/s**, best cell **279.27 tok/s**
+- Quality: 189/195 equivalent; W8A8=0/1 greedy output byte-identical
+
+See `muse-inference/docs/xe2-b60-phase6.md` for details, configuration, and limits.
+
 ## Status
 
 Native engine and runner binary only. Python wrapper, wheel and catalog integration for an `xpu` variant are not done.
