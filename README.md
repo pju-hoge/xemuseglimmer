@@ -55,6 +55,25 @@ Full detail in `muse-inference/docs/xe2.md` ("Round 2"). Baseline kept as tag `b
   accuracy loss, but draft acceptance moves with the changed rounding and end-to-end speed is flat to slightly lower, so
   it is **not** the default. Goal "code > 100 tok/s" was **not** reached.
 
+### Round 3: DFlash cost structure and adaptive draft length
+
+Greedy, 200 generated tokens, 3 runs (tok/s, clean runs). Plain decode is 24.8 tok/s on all prompts; peak VRAM 16.1 GB plain, 18.6 GB with DFlash.
+
+| prompt | n_draft=7 (round-1 setting) | n_draft=15 (engine default) | best fixed n | adaptive (opt-in) |
+|---|---|---|---|---|
+| code | 82.3 | 96.9 | 97.0 (15) | 95.8 |
+| natural language | 40.5 | 41.1 | 43.9 (9) | 44.8 |
+| math | 91.0 | 99.6 | 108.0 (11) | 98.3 |
+| JSON | 98.9 | 115.1 | 115.1 (15) | 105.6 |
+
+- The draft block is 16 tokens, so n_draft is capped at 15 (19/23/31 are refused by the engine).
+- Verify costs 38.5 ms (1 proposal) to 54.4 ms (15), with a step at 6-8 rows; draft 9-12 ms; everything else under 1 ms. n_draft=7 sits on the worst point of
+  that curve: leaving `n_draft` unset (= 15) is 8-18% faster than 7 on every prompt, with no code change. Code generation still tops out at 97 tok/s (>100 is only reached on math and JSON); the 100 tok/s code goal is not met.
+- `DFLASH_ADAPTIVE=1` (opt-in) picks the length that maximises expected committed tokens per second. It avoids the bad cases of a fixed length (natural language, 1024 tokens: 42.4 vs 33.8 tok/s for fixed 15)
+  but loses 1-8% to fixed 15 on high-acceptance prompts and was worse under sampling, so it stays off by default. Changing the draft length costs ~4-6 ms per change (shape change).
+- A K-split knob for the 16-column kernel (draft + verify) gave nothing; the default is already optimal. Accuracy is unchanged (top-1 99.1-99.6%, mean KL 2-3.3e-4; round-2 reference 99.4% / 4e-4).
+- Graphs (`muse-inference/docs/img/xe2/*.png|svg`), raw data (`muse-inference/docs/data/xe2_round3`) and all details: `muse-inference/docs/xe2.md`, "Round 3".
+
 ## What was found
 
 - Plain decode is already at the memory roofline: 15.7 GB per token at 456 GB/s is 34.4 ms, and the measured device
@@ -89,6 +108,10 @@ muse-inference/packaging/xpu/bench_stats.sh <build> M T sycl:1 3 200 --         
 muse-inference/packaging/xpu/bench_stats.sh <build> M T sycl:1 3 200 -- -dflash -dflash_draft dflash2.ptn -dflash_n_draft 7
 GGML_SYCL_XMX_MAX_COLS=8 ...   # same DFlash run, reproduces the unpatched 50.5 tok/s
 python muse-inference/packaging/xpu/check_greedy.py        # DFlash vs plain greedy agreement
+# round 3
+python3 muse-inference/packaging/xpu/dflash_sweep.py <build> M D T sycl:1 out.jsonl --nd 1,3,5,7,9,11,15 --prompts code,nl,math,json --reps 3 [--diag]
+python  muse-inference/packaging/xpu/dflash_report.py clean.jsonl diag.jsonl docs/img/xe2 cmp_200.jsonl,cmp_1024.jsonl   # graphs + table (numpy, matplotlib)
+DFLASH_ADAPTIVE=1 ... -dflash_n_draft 15                     # opt-in adaptive draft length
 ```
 
 ## Layout

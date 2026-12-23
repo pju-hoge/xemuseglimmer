@@ -185,3 +185,152 @@ Reproduce: `bench_stats.sh <build> M T sycl:1 3 200 -- -dflash -dflash_draft D -
 - n_draft 3/5/15 with a smaller K split: within noise (<= 1 ms per verify).
 - A nuisance found: touching the cmake cache (`GGML_SYCL_DEVICE_ARCH` left over from the AOT test) made ninja rebuild
   ggml-sycl as AOT; unset it before building, and a killed ninja deletes its output library.
+
+# Round 3: where the DFlash cycle goes, draft length, adaptive draft length
+
+Baseline kept: tag `baseline-82tps` (n_draft=7, 82.3 tok/s on the code prompt). All numbers: Arc Pro B60 (`sycl:1`), JIT build,
+Muse-Glimmer-1.5-30B Q4_K + dflash2 draft, greedy unless stated, 3 runs per cell (greedy runs are deterministic, so the spread is
+tiny; it is not a confidence interval over prompts). Reproduce: `packaging/xpu/dflash_sweep.py`, graphs/tables with
+`packaging/xpu/dflash_report.py`. Raw data: `docs/data/xe2_round3/*.jsonl` (one JSON object per run).
+
+## 1. Cost structure of a DFlash cycle
+
+**Supported n_draft.** The draft block is 16 tokens, so the engine accepts at most 15 proposals per cycle
+(`blocks of 16 make at most 15`; 31, 23, 19 are refused at start-up with error 18). The sweep therefore covers 1, 3, 5, 7, 9, 11, 15
+(and 2, 4, 6, 8, 10, 12, 13, 14 on the code prompt only, to fill in the verify-cost curve). Raising the limit would need a draft with a
+larger block, i.e. a model change, which is out of scope.
+
+**Method.** Two passes per cell: tok/s and E2E (prefill + decode) from a clean run (no diagnostics), and verify / draft / other ms,
+committed tokens per cycle, acceptance from a `SPEC_TIMING=1` run (diagnostics cost ~2-4%). "draft" is the host time of the ahead
+`propose` call, "other" is cycle time minus verify minus draft. Peak VRAM is the sum of `drm-total-vram` over the process' DRM fdinfo, polled at 20 Hz.
+200 generated tokens. Plain greedy decode: 24.8 tok/s on all four prompts (3 runs each, 24.7-24.95), peak VRAM 16.1 GB; DFlash adds 2.5 GB (draft weights + buffers), independent of n_draft.
+
+| prompt | n | tok/s (clean) | verify ms | draft ms | other ms | committed/cycle | accept % | E2E ms | VRAM MiB |
+|---|---|---|---|---|---|---|---|---|---|
+| code | 1 | 40.4 ±0.1 | 38.5 | 8.8 | 0.1 | 1.92 | 92.3 | 8237 | 18594 |
+| code | 3 | 63.2 ±0.1 | 41.1 | 9.5 | 0.2 | 3.23 | 74.2 | 6511 | 18594 |
+| code | 5 | 80.8 ±0.4 | 43.0 | 9.8 | 0.3 | 4.35 | 67.4 | 5981 | 18594 |
+| code | 7 | 81.1 ±0.9 | 48.2 | 10.7 | 0.4 | 4.88 | 57.1 | 5593 | 18594 |
+| code | 9 | 91.5 ±0.7 | 50.4 | 11.1 | 0.5 | 5.71 | 54.3 | 5499 | 18594 |
+| code | 11 | 94.8 ±0.6 | 51.6 | 11.3 | 0.5 | 6.06 | 46.3 | 5308 | 18594 |
+| code | 15 | 96.4 ±0.5 | 54.4 | 11.5 | 0.6 | 6.45 | 37.8 | 5356 | 18594 |
+| nl | 1 | 35.1 ±0.1 | 38.4 | 9.2 | 0.1 | 1.68 | 67.2 | 8878 | 18594 |
+| nl | 3 | 43.0 ±0.2 | 41.1 | 9.7 | 0.2 | 2.20 | 39.6 | 7808 | 18594 |
+| nl | 5 | 42.9 ±0.5 | 43.0 | 9.9 | 0.2 | 2.30 | 25.7 | 7806 | 18594 |
+| nl | 7 | 40.2 ±0.3 | 48.2 | 10.4 | 0.2 | 2.38 | 19.6 | 8080 | 18594 |
+| nl | 9 | 43.7 ±0.2 | 50.6 | 10.8 | 0.2 | 2.70 | 18.8 | 7720 | 18594 |
+| nl | 11 | 42.8 ±0.2 | 51.8 | 10.9 | 0.2 | 2.70 | 15.4 | 7803 | 18594 |
+| nl | 15 | 41.0 ±0.1 | 54.5 | 11.1 | 0.2 | 2.70 | 11.3 | 7957 | 18593 |
+| math | 1 | 40.5 ±0.0 | 38.5 | 8.9 | 0.1 | 1.92 | 91.3 | 7958 | 18578 |
+| math | 3 | 66.5 ±0.0 | 41.2 | 9.6 | 0.3 | 3.39 | 80.2 | 6021 | 18578 |
+| math | 5 | 94.1 ±0.0 | 43.1 | 9.7 | 0.4 | 5.00 | 79.5 | 5152 | 18578 |
+| math | 7 | 90.8 ±0.0 | 48.3 | 10.7 | 0.5 | 5.41 | 63.3 | 5225 | 18578 |
+| math | 9 | 103.7 ±0.1 | 50.5 | 11.1 | 0.6 | 6.45 | 61.6 | 4940 | 18578 |
+| math | 11 | 108.0 ±0.1 | 51.9 | 11.4 | 0.6 | 6.90 | 55.2 | 4903 | 18578 |
+| math | 15 | 99.6 ±0.0 | 54.8 | 11.6 | 0.6 | 6.67 | 39.3 | 5037 | 18578 |
+| json | 1 | 41.0 ±0.0 | 38.5 | 8.8 | 0.1 | 1.94 | 93.2 | 7892 | 18578 |
+| json | 3 | 70.2 ±0.1 | 41.1 | 9.4 | 0.3 | 3.57 | 86.3 | 5853 | 18578 |
+| json | 5 | 93.9 ±0.2 | 43.1 | 9.8 | 0.4 | 5.00 | 79.5 | 5138 | 18578 |
+| json | 7 | 98.9 ±0.2 | 48.3 | 10.8 | 0.5 | 5.88 | 69.3 | 5042 | 18578 |
+| json | 9 | 106.8 ±0.1 | 50.5 | 11.3 | 0.5 | 6.67 | 62.6 | 4882 | 18578 |
+| json | 11 | 107.9 ±0.1 | 51.8 | 11.5 | 0.6 | 6.90 | 53.3 | 4900 | 18578 |
+| json | 15 | 115.1 ±0.0 | 54.5 | 11.7 | 0.6 | 7.69 | 44.4 | 4746 | 18578 |
+
+Graphs (PNG + SVG in `docs/img/xe2/`): `draft_length_vs_throughput`, `draft_length_vs_acceptance`, `cycle_latency_breakdown`,
+`acceptance_by_position`, `fixed_vs_adaptive`.
+
+What the cost structure says:
+- **Verify cost grows ~0.9 ms per extra row, with a step at 6-8 rows**: n=1..15 -> 38.5, 40.6, 41.1, 42.5, 43.0, 46.1, 48.2, 49.8, 50.4, 51.0, 51.6,
+  52.4, 53.1, 53.8, 54.4 ms (identical on every prompt). Draft cost is 8.8 -> 11.7 ms; "other" is below 1 ms. A cycle is 47-67 ms.
+- **n_draft=7 (the round-1 choice) sits on the worst point of that curve**: it pays the 8-row step (+5 ms over n=5) and loses to n=9 by 8-14% on every
+  prompt. The engine's own default (`--dflash_n_draft 0` = 15) was already 18% faster than the documented n=7 on code (96.9 vs 82.3 tok/s).
+  Best fixed n per prompt (200 tokens, measured grid): code 15, natural language 9, math 11, JSON 15.
+- **Acceptance per position falls fast on prose, slowly on structured output.** P(first j proposals all accepted) at n=15 (one greedy trajectory per prompt, ~31-74 cycles, so noisy):
+  code 0.81, 0.68, 0.65, 0.52 ... 0.10 at j=15; natural language 0.69, 0.39, 0.27, 0.14 ... ~0 beyond j=8. More proposals cannot help natural language: it commits 2.7 tokens/cycle at best.
+- **Run-to-run structure.** Because the draft is conditioned on where the previous cycle ended, committed tokens per cycle is not monotonic in n
+  (math: 6.90 at n=11, 6.67 at n=15): +-8% between neighbouring n is trajectory noise, not a property of the kernel.
+- The code prompt is limited to ~97 tok/s: verify 54 ms + draft 12 ms for 6.45 committed tokens. 100 tok/s is reached only on math (108, n=11) and JSON (115-119, n=15).
+  **The goal ">100 tok/s on code" is not met** (best 97.1).
+
+## 2. Adaptive draft length (opt-in, `DFLASH_ADAPTIVE=1`)
+
+Patch `executorch/0003`. After every verify, per-position decayed counts (decay 0.95 per cycle, prior weight 3) give q_j = P(position j accepted | j-1 accepted);
+the controller picks the n in 1..n_draft maximising E(n)/T(n), E(n) = 1 + sum_{j<=n} prod_{i<=j} q_i and
+T(n) = verify_ms(n) + draft_ms. verify_ms(n) starts from the measured table above and is updated online (EMA 0.15) from the engine's own host timers;
+a change needs a 3% better rate. It optimises tokens per second, not acceptance rate. Start with `-dflash_n_draft 15`.
+
+**Cost of changing n.** No recompilation or reallocation is visible (all kernels are in the JIT module at start-up; first visit of a new n costs roughly 1-3 ms, confounded by cold start).
+But alternating n between 7 and 15 every cycle (`DFLASH_ALT=7,15`, forced) makes every verify 3.5-6.4 ms slower (n=7: 48.2 -> 52.5-54.6, n=15: 54.4 -> 57.9-60.2; 2 runs),
+i.e. **a change of shape costs ~4-6 ms**, which is why the controller uses hysteresis. (Likely the ggml graph / buffer re-plan on a shape change; not profiled.)
+A stable controller changes n a handful of times per run.
+
+**Fixed vs adaptive** (greedy, tok/s, 3 runs; "best fixed" is the best of the 200-token grid above, so it is an oracle chosen after the fact):
+
+| prompt | tokens | fixed 7 | fixed 15 (default) | best fixed | adaptive |
+|---|---|---|---|---|---|
+| code | 200 | 82.3 | 96.9 | 97.0 (15) | 95.8 |
+| code | 1024 | 78.8 | 95.3 | 95.3 (15) | 94.1 |
+| natural language | 200 | 40.5 | 41.1 | 43.9 (9) | 44.8 |
+| natural language | 1024 | 41.9 | 33.8 | 37.1 (9) | 42.4 |
+| math | 200 | 91.0 | 99.6 | 108.0 (11) | 98.3 |
+| math | 1024 | 90.1 | 96.6 | 97.2 (11) | 97.1 |
+| JSON | 200 | 98.9 | 115.1 | 115.1 (15) | 105.6 |
+| JSON | 1024 | 91.1 | 118.9 | 118.8 (15) | 112.5 |
+
+Reading: adaptive removes the bad cases of a fixed length (natural language at 1024 tokens: +25% over fixed 15, which loses 20% to fixed 7 there)
+and is never far below the better fixed choice, but on high-acceptance prompts it settles on n=10-14 and loses 1-8% against n=15 (code -1%, JSON -5 to -8%, math -1% / 0%).
+It does not beat a well-chosen fixed n=15 on average, and **under sampling (temperature 0.7, top-p 0.9) it was worse**: code 68.2 vs 83.3 tok/s (fixed 15; plain 24.5, fixed 7 81.3), natural language 39.4 vs 44.7 (fixed 15,
++-17 run-to-run). Sampling spreads are large (+-7 tok/s), DFlash itself stays 3.3-3.4x (code) / 1.5-1.8x (natural language) over plain.
+
+Decision: **kept as an opt-in env knob, default off.** The recommended default is `n_draft` unset (= 15) rather than 7.
+Accuracy of the adaptive path (below) is not worse.
+
+## 3. The draft model
+
+unitrace of one draft call (n_draft=7 trace from round 2, device time 8.75 ms of a 59 ms cycle; host time 10.7-11.7 ms):
+
+| part | device ms | notes |
+|---|---|---|
+| XMX GEMMs (42 launches) | 5.9 | 2.3 GB of draft weights at 456 GB/s is 5.0 ms; achieved ~390 GB/s overall |
+| of which vocabulary projection | 1.9 | one launch, ~300 GB/s, the largest op of the draft |
+| `sgemm_nocopy_tn` (oneMKL fp32, not XMX; attention scores/values, 2 per layer) | 0.96 | 10 launches, ~95 us each |
+| `bin_bcast` (156 launches, ~4 us), `pad`, `top_k`, copies, quantize | ~1.9 | launch-bound small kernels |
+
+The draft is 15% of a cycle and its GEMMs are within ~25% of the bandwidth floor, so even a perfect GEMM would save ~1 ms (<2%) per cycle;
+the visible part of the host time is the 448-byte D2H readback of the proposals (~1.9 ms gap), which cannot overlap because verify needs the tokens.
+
+**Hypothesis tested (the one): K-split of the 16-column XMX tile** (used by the draft and by every verify with n >= 8). A `GGML_SYCL_XMX_KS16` knob selecting 8 or 32 threads (default 16), code prompt, 3 runs each, diagnostics on:
+
+| KS16 | n=9 verify / draft ms, tok/s | n=15 verify / draft ms, tok/s |
+|---|---|---|
+| 16 (default) | 50.3 / 11.2, 92.2 | 54.3 / 11.6, 97.0 |
+| 8 | 49.8 / 11.0, 93.2 | 54.1 / 11.9, 90.9 (acceptance changed: 34.7% vs 37.8%) |
+| 32 | 53.7 / 12.9, 85.0 | 57.8 / 12.9, 85.1 |
+
+Result: **the default of 16 is already the best; failed hypothesis, not committed** (source change reverted). 8 is within noise on device time, 32 is 7% slower.
+Candidates that remain (none tried): replacing the draft's fp32 sgemm attention by an XMX/ESIMD kernel (<=1 ms), fusing the ~150 tiny elementwise kernels (~1-2 ms of launch gaps), shape-stable graphs for the 4-6 ms shape-change cost.
+
+## 4. Accuracy gate (reference for acceptance: top-1 99.4%, mean KL ~4e-4 of round 2)
+
+Teacher-forced rows against plain greedy, 4 prompts x 200 tokens (same prompts/method as round 2):
+
+| config | rows | top-1 | top-5 set | max abs err | KL mean | KL max |
+|---|---|---|---|---|---|---|
+| n=7 default (round 2) | 482 | 99.38% | 92.3% | 1.38 | 3.99e-4 | 1.10e-2 |
+| n=15 / n=11 (identical numerics) | 438 | 99.09% | 92.9% | 0.60 | 2.25e-4 | 7.0e-3 |
+| n=15 adaptive | 695 | 99.57% | 92.9% | 3.05 | 3.32e-4 | 9.8e-3 |
+
+1024 tokens (rows up to the first divergence, so only ~450 rows per config): n=15 99.09% / KL 2.25e-4; adaptive 99.12% / KL 2.68e-4, max abs err 0.89.
+No config is worse than the round-2 reference in top-1 or KL. The 3.05 max-abs-error is one outlier row of the adaptive run (rows run through different kernels as n changes); KL max stays below the reference.
+First divergences remain at near-ties (top1-top2 gap 0.003-0.23 logit). Not measured: task-quality benchmarks; a fp32 oracle.
+
+## Round 3 failed / negative hypotheses
+- Fixed n=7 as the "default" - it is the worst point of the verify-cost curve (see section 1).
+- 16-column K-split (KS16 = 8 or 32) - no gain.
+- Adaptive length beating the best fixed n - no; it protects against a bad fixed n (prose) and is neutral-to-slightly-negative elsewhere; negative under sampling.
+
+## Remaining bottleneck
+Verify (45-50 ms of device time per cycle, weight-bandwidth bound at 8-16 columns) is 80% of a cycle; draft 15%, everything else <2%.
+Next experiments in order of expected size: shape-stable verify graphs (4-6 ms per shape change, only matters for adaptive), larger draft block (needs a new draft: out of scope here), draft-side fusion (<=2 ms).
+
+Final-binary check after reverting the KS16 experiment: code, 3 runs, n=7 81.5 tok/s, n=15 96.0 tok/s (consistent with the sweep).

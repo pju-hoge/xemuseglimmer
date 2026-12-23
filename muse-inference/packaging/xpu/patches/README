@@ -6,3 +6,5 @@ executorch/0001: the batching runner prints the engine's own prefill/decode acco
       tokens). Default 32 = unchanged. 8 cuts verify by ~5% but did not improve end-to-end speed (see docs/xe2.md).
 executorch/0002: diagnostics, inert unless set: SPEC_TIMING=1 (host phase timers of verify/draft/accept, engine run)
       and LOGIT_DUMP=<file> (full logit rows of every plain decode and verify, for packaging/xpu/compare_logits.py).
+executorch/0003: opt-in adaptive draft length (DFLASH_ADAPTIVE=1; DFLASH_ALT=7,15 forces alternation to measure the shape-change cost)
+      and, under SPEC_TIMING, the n:k accept histogram and verify ms by n. Inert unless set.
