@@ -143,6 +143,10 @@ handling, and Q4_1 KV dequantization improvements.
   (`--no-cache`) and `reasoning_effort=low`. PP = prompt-processing throughput, TG =
   token-generation throughput (tok/s).
 
+> **Note:** These Phase 4–6 benchmarks were measured with `n_draft=7`. Upstream round 3 later
+> made `n_draft=15` the engine default, which further improves decode throughput; the prefill and
+> long-context improvements in this patch set are independent of draft length.
+
 | PP tokens | TG tokens | Concurrency | PP tok/s | TG tok/s |
 |---:|---:|---:|---:|---:|
 | 128 | 128 | 1 | 344.1 | 126.9 |
