@@ -18,11 +18,16 @@ Greedy decoding, 200 new tokens, code prompt, 3 runs each (spread < 1%). Numbers
 |---|---|---|
 | Plain decode (no DFlash) | 24.8 | 1.0x |
 | DFlash (`n_draft=7`), upstream ggml | 50.5 | 2.0x |
-| DFlash (`n_draft=7`), with patch 0001 | **82.3** | **3.3x** |
+| DFlash (`n_draft=7`), with patch 0001 | 82.3 | 3.3x |
+| DFlash (`n_draft=15`, the engine default), with patch 0001 | **97.0** | **3.9x** |
+
+**Above 100 tok/s** (round 3, `n_draft` unset = 15 or the best fixed value, greedy, 200 tokens, 3 runs):
+**JSON generation 115 tok/s (4.6x)** and **math 108 tok/s (4.4x, n_draft=11)**; 1024-token runs hold it (JSON 118.9, math 97-108).
+Code generation tops out at 97 tok/s and natural language at 44 tok/s (1.8x). Per-prompt table in "Round 3" below.
 
 Patch 0001 alone gives 1.63x over unpatched DFlash.
 
-`n_draft` sweep (decode tok/s, 1 run each). The best value depends on the prompt, so the default stays at 7:
+Round-1 `n_draft` sweep (decode tok/s, 1 run each; superseded by round 3, which shows n=7 is the worst point and the engine default 15 is better):
 
 | n_draft | 3 | 5 | 7 | 11 | 15 |
 |---|---|---|---|---|---|
