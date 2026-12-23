@@ -70,7 +70,8 @@ C4 **252.98 tok/s**. Best cell: 279.27 tok/s.
 - W8A8=0 vs W8A8=1 greedy equivalence: byte-identical on 27-, 1,012-, and 2,982-token prompts
 - C++ tests (performance-guard subsets): batching 243/243, serving 301/301, cache 71/71,
   native engine 216/216 (includes the new off-graph ring active-span GPU test).
-  The full unfiltered suite still has the pre-existing 2 cache-codec and 2 engine-codec/exp failures.
+  The full unfiltered suite still reports 2 cache-codec and 2 engine-codec/exp failures;
+  these were not isolated in this work.
 
 ### Single-stream context limits
 
